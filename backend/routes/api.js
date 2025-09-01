@@ -1,20 +1,21 @@
 import express from 'express';
 import dotenv from 'dotenv';
+import { auth } from '../middleware/auth.js';
+import Conversation from '../models/Conversation.js';
 
 dotenv.config();
 
 const router = express.Router();
-
-const conversations = new Map();
 
 const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'llama3.1:8b';
 const MAX_CONVERSATION_HISTORY = parseInt(process.env.MAX_CONVERSATION_HISTORY) || 20;
 const CONTEXT_MESSAGES = parseInt(process.env.CONTEXT_MESSAGES) || 10;
 
-router.post('/chat', async (req, res) => {
+router.post('/chat', auth, async (req, res) => {
   try {
-    const { message, username } = req.body;
+    const { message, conversationId } = req.body;
+    const userId = req.user._id;
     
     if (!message) {
       return res.status(400).json({
@@ -23,21 +24,40 @@ router.post('/chat', async (req, res) => {
       });
     }
 
-    if (!conversations.has(username)) {
-      conversations.set(username, []);
+    let conversation;
+    
+    if (conversationId) {
+      conversation = await Conversation.findOne({ 
+        _id: conversationId, 
+        userId: userId,
+        isActive: true 
+      });
+      
+      if (!conversation) {
+        return res.status(404).json({
+          success: false,
+          message: 'Conversation not found'
+        });
+      }
+    } else {
+      conversation = new Conversation({
+        userId: userId,
+        title: message.substring(0, 50) + (message.length > 50 ? '...' : ''),
+        messages: []
+      });
+      await conversation.save();
     }
-    const userConversation = conversations.get(username);
 
-    userConversation.push({ role: 'user', content: message });
+    await conversation.addMessage('user', message);
 
-    const recentMessages = userConversation.slice(-CONTEXT_MESSAGES);
+    const recentMessages = conversation.getRecentMessages(CONTEXT_MESSAGES);
     const context = recentMessages.map(msg => `${msg.role}: ${msg.content}`).join('\n');
 
-    const contextualPrompt = `You are having a conversation with ${username}. Here's the recent conversation history:
+    const contextualPrompt = `You are having a conversation with ${req.user.username}. Here's the recent conversation history:
 
 ${context}
 
-Please respond naturally and remember details about ${username} from the conversation. Be helpful and engaging.`;
+Please respond naturally and remember details about ${req.user.username} from the conversation. Be helpful and engaging.`;
 
     const response = await fetch(`${OLLAMA_BASE_URL}/api/generate`, {
       method: 'POST',
@@ -55,15 +75,17 @@ Please respond naturally and remember details about ${username} from the convers
     
     const data = await response.json();
     
-    userConversation.push({ role: 'assistant', content: data.response });
+    await conversation.addMessage('assistant', data.response);
 
-    if (userConversation.length > MAX_CONVERSATION_HISTORY) {
-      userConversation.splice(0, userConversation.length - MAX_CONVERSATION_HISTORY);
+    if (conversation.messages.length > MAX_CONVERSATION_HISTORY) {
+      conversation.messages = conversation.messages.slice(-MAX_CONVERSATION_HISTORY);
+      await conversation.save();
     }
 
     res.json({ 
       success: true,
-      reply: data.response 
+      reply: data.response,
+      conversationId: conversation._id
     });
   } catch (error) {
     console.error('Error with Ollama:', error);
@@ -75,24 +97,88 @@ Please respond naturally and remember details about ${username} from the convers
   }
 });
 
-router.get('/conversation/:username', (req, res) => {
-  const { username } = req.params;
-  const conversation = conversations.get(username) || [];
-  
-  res.json({
-    success: true,
-    conversation: conversation
-  });
+router.get('/conversations', auth, async (req, res) => {
+  try {
+    const conversations = await Conversation.find({ 
+      userId: req.user._id,
+      isActive: true 
+    })
+    .select('title createdAt updatedAt messages')
+    .sort({ updatedAt: -1 })
+    .limit(50);
+
+    res.json({
+      success: true,
+      conversations: conversations
+    });
+  } catch (error) {
+    console.error('Error fetching conversations:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch conversations'
+    });
+  }
 });
 
-router.delete('/conversation/:username', (req, res) => {
-  const { username } = req.params;
-  conversations.delete(username);
-  
-  res.json({
-    success: true,
-    message: 'Conversation history cleared'
-  });
+router.get('/conversation/:conversationId', auth, async (req, res) => {
+  try {
+    const { conversationId } = req.params;
+    const conversation = await Conversation.findOne({ 
+      _id: conversationId, 
+      userId: req.user._id,
+      isActive: true 
+    });
+    
+    if (!conversation) {
+      return res.status(404).json({
+        success: false,
+        message: 'Conversation not found'
+      });
+    }
+    
+    res.json({
+      success: true,
+      conversation: conversation
+    });
+  } catch (error) {
+    console.error('Error fetching conversation:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch conversation'
+    });
+  }
+});
+
+router.delete('/conversation/:conversationId', auth, async (req, res) => {
+  try {
+    const { conversationId } = req.params;
+    const conversation = await Conversation.findOneAndUpdate(
+      { 
+        _id: conversationId, 
+        userId: req.user._id 
+      },
+      { isActive: false },
+      { new: true }
+    );
+    
+    if (!conversation) {
+      return res.status(404).json({
+        success: false,
+        message: 'Conversation not found'
+      });
+    }
+    
+    res.json({
+      success: true,
+      message: 'Conversation deleted successfully'
+    });
+  } catch (error) {
+    console.error('Error deleting conversation:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to delete conversation'
+    });
+  }
 });
 
 router.get('/health', (req, res) => {
@@ -100,7 +186,6 @@ router.get('/health', (req, res) => {
     success: true, 
     message: 'Backend is running',
     timestamp: new Date().toISOString(),
-    activeConversations: conversations.size,
     configuration: {
       ollamaUrl: OLLAMA_BASE_URL,
       model: OLLAMA_MODEL,
